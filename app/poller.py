@@ -1,7 +1,11 @@
 import asyncio
 import logging
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+from http_client import RateLimitedError
 
 from .dates import resolve_dates
 from .matcher import ShowtimeMatch, find_matches
@@ -12,6 +16,10 @@ MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 MAX_MATCHES_IN_DETAIL = 20
+
+# Pause between consecutive BookMyShow requests so a watch spanning many dates
+# does not burst-fire them and trip Cloudflare's rate limit.
+REQUEST_GAP_SECONDS = 1.0
 
 
 def _date_display(date_code: str) -> str:
@@ -54,12 +62,23 @@ def _build_message(watch: Dict[str, Any], match: ShowtimeMatch) -> str:
 
 
 class Poller:
-    def __init__(self, db, api, settings, notifier, tick_seconds: Optional[float] = None):
+    def __init__(
+        self,
+        db,
+        api,
+        settings,
+        notifier,
+        tick_seconds: Optional[float] = None,
+        request_gap_seconds: float = REQUEST_GAP_SECONDS,
+    ):
         self.db = db
         self.api = api
         self.settings = settings
         self.notifier = notifier
         self.tick_seconds = tick_seconds or settings.poll_tick_seconds
+        self.request_gap_seconds = request_gap_seconds
+        # Set when BookMyShow answers 429: no request goes out before then.
+        self.blocked_until: Optional[datetime] = None
         self._lock: Optional[asyncio.Lock] = None
         self._task: Optional[asyncio.Task] = None
 
@@ -92,8 +111,18 @@ class Poller:
                 logger.exception("poll tick failed")
             await asyncio.sleep(self.tick_seconds)
 
+    def _blocked(self, now: Optional[datetime] = None) -> bool:
+        now = now or datetime.now(timezone.utc)
+        return self.blocked_until is not None and now < self.blocked_until
+
+    def _blocked_message(self) -> str:
+        local = self.blocked_until.astimezone(ZoneInfo(self.settings.timezone))
+        return f"BookMyShow is rate-limiting requests; retrying after {local:%H:%M}"
+
     async def tick(self) -> None:
         now = datetime.now(timezone.utc)
+        if self._blocked(now):
+            return
         for watch in self.db.watching_watches():
             if self._is_due(watch, now):
                 await self.check_watch(watch["id"], notify=True)
@@ -119,6 +148,17 @@ class Poller:
             return await asyncio.to_thread(self._run_check, watch, notify)
 
     def _run_check(self, watch: Dict[str, Any], notify: bool) -> Dict[str, Any]:
+        if self._blocked():
+            # Asking again while blocked only extends the block; send nothing.
+            message = self._blocked_message()
+            self.db.update_watch(watch["id"], {"last_error": message})
+            return {
+                "watch": self.db.get_watch(watch["id"]),
+                "matches": [],
+                "notified": False,
+                "error": message,
+            }
+
         date_codes, date_error = resolve_dates(
             watch["date_mode"], watch["date_start"], watch["date_end"], self.settings.timezone
         )
@@ -129,11 +169,20 @@ class Poller:
         if date_error:
             errors.append(date_error)
 
-        for date_code in date_codes:
+        for index, date_code in enumerate(date_codes):
+            if index and self.request_gap_seconds:
+                time.sleep(self.request_gap_seconds)
             try:
                 response = self.api.fetch_cinema_showtimes(
                     watch["venue_code"], watch["region_code"], date_code
                 )
+            except RateLimitedError as exc:
+                self.blocked_until = datetime.now(timezone.utc) + timedelta(
+                    seconds=exc.retry_after
+                )
+                logger.warning("BookMyShow rate limit: pausing for %ss", exc.retry_after)
+                errors.append(f"{date_code}: {self._blocked_message()}")
+                break
             except Exception as exc:  # network / BMS rejection
                 errors.append(f"{date_code}: {type(exc).__name__}: {exc}")
                 continue

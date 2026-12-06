@@ -9,6 +9,7 @@ from app.db import Database
 from app.main import create_app
 from app.matcher import find_matches, normalize_format
 from app.poller import Poller
+from http_client import RateLimitedError
 from bmsTypes import BMSRegion, CinemaPageApiResponse, Movie, Venue
 
 CITY = {
@@ -165,6 +166,12 @@ class FakeApi:
         return CinemaPageApiResponse.parse_obj(make_response(date, showtimes=self.showtimes))
 
 
+class RateLimitedApi(FakeApi):
+    def fetch_cinema_showtimes(self, venue_code, region_code, date=None):
+        self.calls.append((venue_code, region_code, date))
+        raise RateLimitedError(retry_after=120)
+
+
 class FakeNotifier:
     def __init__(self):
         self.calls = []
@@ -272,7 +279,14 @@ def make_poller(tmp_path, api=None, notifier=None):
     db.init()
     seed_recipients(db)
     settings = Settings(database_path=tmp_path / "bms.db")
-    poller = Poller(db, api or FakeApi(), settings, notifier or FakeNotifier(), tick_seconds=0.01)
+    poller = Poller(
+        db,
+        api or FakeApi(),
+        settings,
+        notifier or FakeNotifier(),
+        tick_seconds=0.01,
+        request_gap_seconds=0,
+    )
     return db, poller
 
 
@@ -303,6 +317,31 @@ def test_poller_records_errors_without_stopping(tmp_path):
     assert notifier.calls == []
     assert stored["state"] == "watching"
     assert "boom" in stored["last_error"]
+
+
+def test_poller_backs_off_after_rate_limit(tmp_path):
+    api = RateLimitedApi()
+    db, poller = make_poller(tmp_path, api)
+    seed_recipients(db)
+    watch = db.create_watch(
+        {**WATCH_PAYLOAD, "date_mode": "range", "date_start": None, "date_end": None}
+    )
+
+    asyncio.run(poller.check_watch(watch["id"]))
+    assert len(api.calls) == 1  # stops at the first 429 instead of trying every date
+    assert poller.blocked_until is not None
+    assert "rate-limiting" in db.get_watch(watch["id"])["last_error"]
+
+    db.update_watch(watch["id"], {"last_checked_at": None})
+    asyncio.run(poller.tick())
+    asyncio.run(poller.check_watch(watch["id"]))
+    assert len(api.calls) == 1  # nothing is sent while blocked
+
+
+def test_rate_limited_error_reads_retry_after():
+    assert RateLimitedError.from_header("2967").retry_after == 2967
+    assert RateLimitedError.from_header(None).retry_after == RateLimitedError.DEFAULT_RETRY_AFTER
+    assert RateLimitedError.from_header("Wed, 21 Oct 2026 07:28:00 GMT").retry_after == 600
 
 
 def test_poller_skips_when_no_showtimes(tmp_path):
