@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
@@ -24,6 +25,22 @@ class ShowtimeMatch:
         }
 
 
+# BookMyShow spells the same screen type differently from cinema to cinema,
+# e.g. "MS-Infinity Vsn 3d" and "MS - Inf Vsn 4DX 3D" for Infinity Vision.
+_FORMAT_ALIASES = [
+    (re.compile(r"^MS (?=INF)"), ""),
+    (re.compile(r"\bINF(?:INITY)? (?:VSN|VISION)\b"), "INFINITY VISION"),
+]
+
+
+def normalize_format(label: Optional[str]) -> str:
+    """Canonical, case-insensitive form of a screen-type label."""
+    text = re.sub(r"[^0-9A-Z]+", " ", (label or "").upper()).strip()
+    for pattern, replacement in _FORMAT_ALIASES:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def _price_range(show) -> str:
     low = (show.MinPrice or "").strip()
     high = (show.MaxPrice or "").strip()
@@ -44,6 +61,11 @@ def find_matches(
 
     ``formats`` empty/None means "any format". A match requires at least one
     listed showtime, which is what "tickets are available" actually means.
+
+    When the requested date has no shows yet, BookMyShow does not return an
+    empty response: it silently falls back to the nearest date that does have
+    shows. Only showtimes actually dated ``date_code`` count, otherwise a show
+    on today's date would be reported as available on every future date.
     """
     if response is None or not response.ShowDetails:
         return []
@@ -52,18 +74,24 @@ def find_matches(
     if not needle:
         return []
 
-    wanted = {f.strip().upper() for f in (formats or []) if f and f.strip()}
+    wanted = {normalize_format(f) for f in (formats or []) if f and f.strip()}
+    date_code = (date_code or "").strip()
 
     matches: List[ShowtimeMatch] = []
     for detail in response.ShowDetails:
+        if (detail.Date or "").strip() != date_code:
+            continue
         for event in detail.Event or []:
             if needle not in (event.EventTitle or "").lower():
                 continue
             for child in event.ChildEvents or []:
                 dimension = (child.EventDimension or "").strip()
-                if wanted and dimension.upper() not in wanted:
+                if wanted and normalize_format(dimension) not in wanted:
                     continue
                 for show in child.ShowTimes or []:
+                    show_date = (show.ShowDateCode or "").strip()
+                    if show_date and show_date != date_code:
+                        continue
                     matches.append(
                         ShowtimeMatch(
                             date=date_code,

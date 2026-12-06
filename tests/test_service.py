@@ -3,11 +3,11 @@ import asyncio
 import pytest
 from fastapi.testclient import TestClient
 
-from app.config import Settings
+from app.config import SUPPORTED_FORMATS, Settings
 from app.dates import resolve_dates
 from app.db import Database
 from app.main import create_app
-from app.matcher import find_matches
+from app.matcher import find_matches, normalize_format
 from app.poller import Poller
 from bmsTypes import BMSRegion, CinemaPageApiResponse, Movie, Venue
 
@@ -223,6 +223,42 @@ def test_find_matches_respects_format_and_title():
     assert find_matches(response, "interstellar", ["3D"], "20261122") == []
     assert len(find_matches(response, "inter", ["IMAX 2D"], "20261122")) == 1
     assert find_matches(response, "dune", None, "20261122") == []
+
+
+def test_find_matches_ignores_bms_fallback_to_another_date():
+    # BMS answers a request for a date with no shows using the nearest date
+    # that has shows; those must not count as availability on the asked date.
+    response = CinemaPageApiResponse.parse_obj(make_response("20261206"))
+    assert find_matches(response, "interstellar", None, "20261211") == []
+    assert find_matches(response, "interstellar", ["IMAX 2D"], "20261212") == []
+
+
+def test_find_matches_ignores_showtimes_dated_elsewhere():
+    payload = make_response("20261211")
+    payload["ShowDetails"][0]["Event"][0]["ChildEvents"][0]["ShowTimes"][0]["ShowDateCode"] = "20261206"
+    response = CinemaPageApiResponse.parse_obj(payload)
+    assert find_matches(response, "interstellar", None, "20261211") == []
+
+
+def test_normalize_format_unifies_bms_spellings():
+    assert normalize_format("MS-Infinity Vsn 3d") == "INFINITY VISION 3D"
+    assert normalize_format("MS - Inf Vsn 4DX 3D") == "INFINITY VISION 4DX 3D"
+    assert normalize_format("Infinity Vision 2D") == "INFINITY VISION 2D"
+    assert normalize_format(" imax  2d ") == "IMAX 2D"
+    assert normalize_format("HDR By Barco") == "HDR BY BARCO"
+
+
+def test_find_matches_matches_infinity_vision_aliases():
+    response = CinemaPageApiResponse.parse_obj(
+        make_response("20261218", title="Avengers: Doomsday", dimension="MS-Infinity Vsn 3d")
+    )
+    assert len(find_matches(response, "doomsday", ["INFINITY VISION 3D"], "20261218")) == 1
+    assert find_matches(response, "doomsday", ["3D"], "20261218") == []
+    assert find_matches(response, "doomsday", ["INFINITY VISION 4DX 3D"], "20261218") == []
+
+
+def test_supported_formats_are_canonical():
+    assert all(normalize_format(f) == f.upper() for f in SUPPORTED_FORMATS)
 
 
 def test_find_matches_requires_a_showtime():

@@ -20,6 +20,9 @@ SUPPORTED_FORMATS = [
     "MX4D 3D",
     "HDR By Barco",
     "ICE 3D",
+    "INFINITY VISION 2D",
+    "INFINITY VISION 3D",
+    "INFINITY VISION 4DX 3D",
 ]
 
 DATE_MODES = ["today", "tomorrow", "exact", "range"]
